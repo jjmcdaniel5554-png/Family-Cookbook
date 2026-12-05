@@ -7,7 +7,7 @@
  */
 'use strict';
 
-const APP_VERSION = '0.1.0';
+const APP_VERSION = '0.1.4';
 const CHUNK_RAW_BYTES = 3 * 1024 * 1024; // must match Code.gs; multiple of 3
 const THUMB_PX = 360;
 const CATEGORIES = ['', 'Appetizers', 'Breads', 'Breakfast', 'Soups and Salads', 'Main Dishes',
@@ -1090,15 +1090,17 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) { Sy
   Sync.soon(1500);
 
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('sw.js').then(reg => {
-      reg.addEventListener('updatefound', () => {
-        const nw = reg.installing;
-        nw && nw.addEventListener('statechange', () => {
-          if (nw.state === 'installed' && navigator.serviceWorker.controller) {
-            toast('A new version is ready. Close and reopen the app to use it.', 6000);
-          }
-        });
-      });
-    }).catch(() => { /* app still works online without it */ });
+    // A new release takes over by itself: when a new service worker claims
+    // this page, reload once so the screen runs the new files.
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || reloaded) return;
+      reloaded = true;
+      location.reload();
+    });
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' })
+      .then(reg => reg.update())
+      .catch(() => { /* app still works online without it */ });
   }
 })();
