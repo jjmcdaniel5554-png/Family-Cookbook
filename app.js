@@ -7,7 +7,7 @@
  */
 'use strict';
 
-const APP_VERSION = '0.1.4';
+const APP_VERSION = '0.1.5';
 const CHUNK_RAW_BYTES = 3 * 1024 * 1024; // must match Code.gs; multiple of 3
 const THUMB_PX = 360;
 const CATEGORIES = ['', 'Appetizers', 'Breads', 'Breakfast', 'Soups and Salads', 'Main Dishes',
@@ -685,9 +685,10 @@ function importFromGallery(preset) {
       toast(`${added} added${dupes ? `, ${dupes} already in the app` : ''}`);
       Sync.soon(); render();
     };
-    if (preset) { await apply(preset); return; }
+    if (preset && preset.Kind) { await apply(preset); return; }
+    const fixedRid = preset && preset.Recipe_ID; // opened from inside a recipe
     const kind = el('select', {},
-      el('option', { value: 'inbox' }, 'Sort later'),
+      fixedRid ? null : el('option', { value: 'inbox' }, 'Sort later'),
       el('option', { value: 'card' }, 'Recipe card'),
       el('option', { value: 'dish' }, 'Dish photo'),
       el('option', { value: 'dish_ai' }, 'AI dish picture'),
@@ -701,7 +702,7 @@ function importFromGallery(preset) {
           await closeSheet();
           let meta = { Kind: k };
           if (k === 'card' || k === 'dish' || k === 'dish_ai') {
-            const rid = await chooseRecipe('Which recipe?');
+            const rid = fixedRid || await chooseRecipe('Which recipe?');
             if (rid === null) return;
             meta.Recipe_ID = rid;
             if (!rid) meta = { Kind: 'inbox', Caption: KIND_LABEL[k] };
@@ -711,6 +712,7 @@ function importFromGallery(preset) {
             const pid = await choosePerson('Who is in these photos?');
             if (pid === null) return;
             meta = pid ? { Kind: 'person', Person_ID: pid } : { Kind: 'inbox', Caption: 'person' };
+            if (fixedRid) meta.Recipe_ID = fixedRid;
           }
           if (meta.Kind === 'card' && files.length > 1) {
             // several card photos into one recipe: front, back, page 2...
@@ -881,15 +883,7 @@ const Screens = {
       el('label', { class: 'field' }, 'Notes', notes),
       el('div', { class: 'row' },
         el('button', { class: 'btn primary', onclick: () => { autosave(); startNewCard(true); } }, '📇 Save, next card'),
-        el('button', { class: 'btn', onclick: () => importFromGallery({ Recipe_ID: id, Kind: 'dish_ai', Is_AI: true }) }, '✨ Add AI dish picture'),
-        el('button', { class: 'btn', onclick: () => {
-          const picking = pickPhotos(false);
-          (async () => {
-            const files = await picking;
-            for (const f of files) await addPhoto(f, { Kind: 'card', Side: await nextCardSide(id), Recipe_ID: id, Source: 'gallery' });
-            if (files.length) { toast(`${files.length} added`); render(); }
-          })();
-        } }, '🖼️ Card from gallery')),
+        el('button', { class: 'btn', onclick: () => importFromGallery({ Recipe_ID: id }) }, '🖼️ From gallery')),
       el('div', { class: 'row' },
         el('button', { class: 'btn danger', onclick: async () => {
           if (!confirm('Remove this recipe from the app? Its photos stay in Drive and move to Sort later.')) return;
