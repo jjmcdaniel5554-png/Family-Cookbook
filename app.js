@@ -1,5 +1,6 @@
 /* Family Cookbook capture app - phone side
- * Version 0.1.0 (Dec 2, 2026)
+ * Version 0.2.0 (Dec 7, 2026): adds checking Claude's readings of the cards
+ * (phone top/bottom, Chromebook side by side) and the large-print Show view.
  *
  * Everything is saved on the phone first (IndexedDB), then uploaded to the
  * Apps Script back end when there is a connection. Photos go up full size,
@@ -7,11 +8,14 @@
  */
 'use strict';
 
-const APP_VERSION = '0.1.5';
+const APP_VERSION = '0.2.0';
 const CHUNK_RAW_BYTES = 3 * 1024 * 1024; // must match Code.gs; multiple of 3
 const THUMB_PX = 360;
-const CATEGORIES = ['', 'Appetizers', 'Breads', 'Breakfast', 'Soups and Salads', 'Main Dishes',
-  'Side Dishes', 'Desserts', 'Cookies and Candy', 'Pies', 'Cakes', 'Drinks', 'Holiday', 'Other'];
+// Cookbook chapters (Italian course order). Value is what goes in the Sheet.
+const CHAPTERS = [['', '(choose later)'], ['Basi', 'Basi: sauces, fillings, doughs'],
+  ['Antipasti', 'Antipasti: starters'], ['Primi', 'Primi: pasta, soup, risotto'],
+  ['Secondi', 'Secondi: meat and fish'], ['Contorni', 'Contorni: vegetables and sides'],
+  ['Dolci', 'Dolci: desserts and cookies']];
 const KIND_LABEL = { card: 'Recipe card', dish: 'Dish photo', dish_ai: 'AI dish picture',
   person: 'Person', inbox: 'Sort later' };
 const SIDE_LABEL = { front: 'Front', back: 'Back', page2: 'Page 2', page3: 'Page 3', page4: 'Page 4' };
@@ -88,16 +92,24 @@ const DB = {
   db: null,
   open() {
     return new Promise((resolve, reject) => {
-      const req = indexedDB.open('family-cookbook', 1);
-      req.onupgradeneeded = () => {
+      const req = indexedDB.open('family-cookbook', 2);
+      req.onupgradeneeded = e => {
         const db = req.result;
-        db.createObjectStore('recipes', { keyPath: 'Recipe_ID' });
-        db.createObjectStore('people', { keyPath: 'Person_ID' });
-        const ph = db.createObjectStore('photos', { keyPath: 'Photo_ID' });
-        ph.createIndex('Recipe_ID', 'Recipe_ID');
-        ph.createIndex('Person_ID', 'Person_ID');
-        ph.createIndex('importKey', 'importKey');
+        if (e.oldVersion < 1) {
+          db.createObjectStore('recipes', { keyPath: 'Recipe_ID' });
+          db.createObjectStore('people', { keyPath: 'Person_ID' });
+          const ph = db.createObjectStore('photos', { keyPath: 'Photo_ID' });
+          ph.createIndex('Recipe_ID', 'Recipe_ID');
+          ph.createIndex('Person_ID', 'Person_ID');
+          ph.createIndex('importKey', 'importKey');
+        }
+        if (e.oldVersion < 2) {
+          // 0.2.0: Claude's readings, and card photos fetched from Drive for checking
+          db.createObjectStore('readings', { keyPath: 'Recipe_ID' });
+          db.createObjectStore('imgcache', { keyPath: 'Photo_ID' });
+        }
       };
+      req.onblocked = () => toast('Close the Family Cookbook in other tabs to finish updating', 8000);
       req.onsuccess = () => { this.db = req.result; resolve(); };
       req.onerror = () => reject(req.error);
     });
@@ -265,11 +277,11 @@ const Sync = {
   },
 
   async counts() {
-    const [recipes, people, photos] = await Promise.all([DB.all('recipes'), DB.all('people'), DB.all('photos')]);
+    const [recipes, people, photos, readings] = await Promise.all([DB.all('recipes'), DB.all('people'), DB.all('photos'), DB.all('readings')]);
     const waiting = photos.filter(p => p.status !== 'done' && !p.Deleted);
     return {
       records: recipes.filter(r => r._dirty).length + people.filter(p => p._dirty).length +
-               photos.filter(p => p._metaDirty).length,
+               photos.filter(p => p._metaDirty).length + readings.filter(r => r._dirty).length,
       photos: waiting.length,
       bytes: waiting.reduce((a, p) => a + (p.Bytes || 0), 0)
     };
@@ -314,6 +326,7 @@ const Sync = {
         const fresh = await DB.get('photos', p.Photo_ID);
         if (fresh) { fresh._metaDirty = 0; await DB.put('photos', fresh); }
       }
+      await Readings.push();
       this.retryMs = 15000;
       localStorage.setItem('fc.lastSync', nowIso());
     } catch (e) {
@@ -395,7 +408,7 @@ function strip(o) {
 }
 function photoMeta(p) {
   return { Photo_ID: p.Photo_ID, Kind: p.Kind, Side: p.Side, Recipe_ID: p.Recipe_ID,
-    Person_ID: p.Person_ID, Caption: p.Caption, Is_AI: p.Is_AI, Deleted: p.Deleted };
+    Person_ID: p.Person_ID, Caption: p.Caption, Is_AI: p.Is_AI, Deleted: p.Deleted, Rotate: p.Rotate || '' };
 }
 
 async function renderSyncBar() {
@@ -470,6 +483,8 @@ async function render() {
     render.lastKey = JSON.stringify(current);
     const fn = Screens[current.name] || Screens.home;
     const frag = await fn(current.params);
+    document.body.dataset.screen = Screens[current.name] ? current.name : 'home';
+    if (current.name !== 'show' && document.fullscreenElement) document.exitFullscreen().catch(() => {});
     view.replaceChildren(frag);
     $('#backBtn').hidden = current.name === 'home';
     window.scrollTo(0, sameScreen ? scroll : 0);
@@ -479,7 +494,8 @@ async function render() {
   }
 }
 function refreshViewQuietly() {
-  if (current.name === 'settings') return; // keep the test result and typed values on screen
+  // Keep typed values, the check screen's place and the Show view steady.
+  if (current.name === 'settings' || current.name === 'check' || current.name === 'show') return;
   if ($('#sheet').hidden && !document.activeElement?.matches('input, textarea, select')) render();
 }
 function setTitle(t) { $('#title').textContent = t; document.title = t + ' - Family Cookbook'; }
@@ -525,7 +541,7 @@ function photoTile(p, onclick) {
   const label = p.Kind === 'card' ? `Card ${SIDE_LABEL[p.Side] || ''}`.trim()
     : p.Kind === 'dish_ai' ? 'AI picture' : KIND_LABEL[p.Kind] || p.Kind;
   return el('button', { class: 'tile', onclick, 'aria-label': label },
-    src ? el('img', { src, alt: '' }) : el('div', { class: 'noimg' }, p.Kind === 'person' ? '👤' : '📷'),
+    src ? el('img', { src, alt: '', style: rotStyle(p.Rotate) }) : el('div', { class: 'noimg' }, p.Kind === 'person' ? '👤' : '📷'),
     el('span', { class: 'st', title: p.status === 'done' ? 'Saved to Drive' : 'Waiting to upload' },
       p.status === 'done' ? '✓' : '⏳'),
     el('span', { class: 'tag' }, label + (p.Caption ? ' · ' + p.Caption : '')));
@@ -757,9 +773,17 @@ async function openPhoto(photoId) {
     : el('span', { class: 'pill warn' }, `Waiting to upload (${fmtBytes(p.Bytes)})`);
 
   const body = el('div', {},
-    img ? el('img', { class: 'preview', src: blobUrl(p.Photo_ID + (p.blob ? ':f' : ':t'), img), alt: '' })
+    img ? el('div', { class: 'preview-wrap' }, el('img', { class: 'preview', src: blobUrl(p.Photo_ID + (p.blob ? ':f' : ':t'), img), alt: '', style: rotStyle(p.Rotate) }))
         : el('div', { class: 'empty', text: 'Preview not on this phone (the full photo is in Drive).' }),
     el('p', {}, status, p.Source === 'gallery' ? ' from gallery' : ''),
+    el('div', { class: 'row' }, el('button', { class: 'btn', onclick: async () => {
+      const fresh = await DB.get('photos', photoId);
+      fresh.Rotate = String(((Number(fresh.Rotate) || 0) + 90) % 360).replace(/^0$/, '');
+      await savePhotoMeta(fresh);
+      await Readings.notePhotoTurn(photoId, fresh.Rotate);
+      const im = $('#sheetBody img.preview');
+      if (im) im.setAttribute('style', rotStyle(fresh.Rotate));
+    } }, '↻ Turn photo')),
     el('label', { class: 'field' }, 'What is it?', kind),
     sideField,
     el('label', { class: 'field' }, 'Recipe', recipe),
@@ -786,6 +810,338 @@ async function openPhoto(photoId) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Readings: Claude's reading of each card, checked here                */
+/* ------------------------------------------------------------------ */
+
+const READY = ['ready to check', 'checking'];
+const STATUS_LABEL = { 'ready to check': 'Ready to check', checking: 'Checking', checked: 'Checked', 'page ready': 'Page ready' };
+
+function rotStyle(r) {
+  const d = Number(r) || 0;
+  return d ? `transform: rotate(${d}deg)` : null;
+}
+
+const Readings = {
+  lastRefresh: 0,
+  refreshing: null,
+
+  parse(rec) {
+    let lines = [];
+    try { lines = JSON.parse(rec.Lines || '[]'); } catch (e) { lines = []; }
+    return Array.isArray(lines) ? lines : [];
+  },
+
+  async all() {
+    return (await DB.all('readings')).filter(r => r.Deleted !== 'yes')
+      .sort((a, b) => ((a.Read_At || '') < (b.Read_At || '') ? 1 : -1));
+  },
+
+  async readyCount() {
+    return (await this.all()).filter(r => READY.includes(r.Status)).length;
+  },
+
+  /** Brings the Readings tab down. Local unsaved checking always wins. */
+  refresh(force = false) {
+    if (this.refreshing) return this.refreshing;
+    if (!Settings.ready() || !navigator.onLine) return Promise.resolve(false);
+    if (!force && Date.now() - this.lastRefresh < 30000) return Promise.resolve(false);
+    this.refreshing = (async () => {
+      try {
+        const r = await Api.call('readings', {}, 60000);
+        if (!r.ok) throw new Error(r.error || 'could not read');
+        this.lastRefresh = Date.now();
+        const byRecipe = {};
+        for (const p of r.photos || []) (byRecipe[p.Recipe_ID] = byRecipe[p.Recipe_ID] || []).push(p);
+        let changed = false;
+        const seen = new Set();
+        for (const x of r.readings || []) {
+          seen.add(x.Recipe_ID);
+          const cur = await DB.get('readings', x.Recipe_ID);
+          const photos = byRecipe[x.Recipe_ID] || [];
+          const recipeTitle = (r.recipeTitles || {})[x.Recipe_ID] || '';
+          let next;
+          if (cur && cur._dirty) {
+            // keep what was checked here; take Claude's columns from the Sheet
+            next = { ...cur, AI_Notes: x.AI_Notes, Page_File_ID: x.Page_File_ID, Read_At: x.Read_At, photos, recipeTitle };
+          } else {
+            next = { ...x, photos, recipeTitle, _dirty: 0 };
+          }
+          if (!cur || JSON.stringify(strip(cur)) !== JSON.stringify(strip(next)) ||
+              JSON.stringify(cur.photos) !== JSON.stringify(photos)) changed = true;
+          await DB.put('readings', next);
+        }
+        for (const cur of await DB.all('readings')) {
+          if (!seen.has(cur.Recipe_ID) && !cur._dirty) { await DB.del('readings', cur.Recipe_ID); changed = true; }
+        }
+        return changed;
+      } catch (e) {
+        return false;
+      } finally {
+        this.refreshing = null;
+      }
+    })();
+    return this.refreshing;
+  },
+
+  async save(rec) {
+    rec.Updated_At = nowIso(); rec._dirty = 1;
+    await DB.put('readings', rec);
+    Sync.soon(1500);
+  },
+
+  /** Sends checked lines and status back to the Sheet (part of Sync.run). */
+  async push() {
+    for (const x of await DB.all('readings')) {
+      if (!x._dirty) continue;
+      const record = { Recipe_ID: x.Recipe_ID, Status: x.Status, Title: x.Title,
+        Italian_Title: x.Italian_Title, Chapter: x.Chapter, Lines: x.Lines, Story: x.Story };
+      const r = await Api.call('updateReading', { record });
+      if (!r.ok && r.error !== 'not_found') {
+        if (r.error === 'too_big') throw new Error('This card has too much text to save in one cell');
+        throw new Error(r.error || 'reading not saved');
+      }
+      const fresh = await DB.get('readings', x.Recipe_ID);
+      if (fresh && fresh.Updated_At === x.Updated_At) { fresh._dirty = 0; await DB.put('readings', fresh); }
+    }
+  },
+
+  /** A photo was turned on the photo sheet: show it the same way here. */
+  async notePhotoTurn(photoId, rotate) {
+    for (const x of await DB.all('readings')) {
+      const p = (x.photos || []).find(q => q.Photo_ID === photoId);
+      if (p) { p.Rotate = rotate || ''; await DB.put('readings', x); }
+    }
+  }
+};
+
+/* Card photos at full size, upright, for checking and showing ---------- */
+
+const CardImages = {
+  memo: new Map(),
+  MAX_PX: 2400,
+
+  async bitmap(blob) {
+    if (typeof createImageBitmap !== 'function') throw new Error('no bitmap');
+    return createImageBitmap(blob); // Chrome applies the camera's own turn (EXIF)
+  },
+  canvasBlob(c) {
+    return new Promise((res, rej) => c.toBlob(b => (b ? res(b) : rej(new Error('no blob'))), 'image/jpeg', 0.88));
+  },
+  /** Smaller copy for storage: a 12 MP photo becomes about 1 MB. */
+  async shrink(blob) {
+    try {
+      const bm = await this.bitmap(blob);
+      const k = Math.min(1, this.MAX_PX / Math.max(bm.width, bm.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(bm.width * k); c.height = Math.round(bm.height * k);
+      const ctx = c.getContext('2d');
+      if (!ctx) throw new Error('no canvas');
+      ctx.drawImage(bm, 0, 0, c.width, c.height);
+      return await this.canvasBlob(c);
+    } catch (e) { return blob; }
+  },
+  async turn(blob, deg) {
+    if (!deg) return { blob, css: 0 };
+    try {
+      const bm = await this.bitmap(blob);
+      const c = document.createElement('canvas');
+      const side = deg === 90 || deg === 270;
+      c.width = side ? bm.height : bm.width; c.height = side ? bm.width : bm.height;
+      const ctx = c.getContext('2d');
+      if (!ctx) throw new Error('no canvas');
+      ctx.translate(c.width / 2, c.height / 2);
+      ctx.rotate(deg * Math.PI / 180);
+      ctx.drawImage(bm, -bm.width / 2, -bm.height / 2);
+      return { blob: await this.canvasBlob(c), css: 0 };
+    } catch (e) { return { blob, css: deg }; }
+  },
+
+  inflight: new Map(),
+  /** The stored copy: from this device's own photo, the cache, or Drive. One download per photo at a time. */
+  base(photo, onProgress) {
+    if (!this.inflight.has(photo.Photo_ID)) {
+      this.inflight.set(photo.Photo_ID, this.load(photo, onProgress).finally(() => this.inflight.delete(photo.Photo_ID)));
+    }
+    return this.inflight.get(photo.Photo_ID);
+  },
+  async load(photo, onProgress) {
+    const local = await DB.get('photos', photo.Photo_ID);
+    if (local && local.blob) return local.blob;
+    const cached = await DB.get('imgcache', photo.Photo_ID);
+    if (cached && cached.blob) return cached.blob;
+    if (!Settings.ready() || !navigator.onLine) {
+      if (local && local.thumb) return local.thumb;
+      throw Object.assign(new Error('This card photo is not on this device yet. Connect to the internet to get it.'), { code: 'network' });
+    }
+    const parts = [];
+    let total = 1, mime = 'image/jpeg';
+    for (let i = 0; i < total; i++) {
+      if (onProgress) onProgress(i, total);
+      const r = await Api.call('getPhoto', { photoId: photo.Photo_ID, index: i }, 120000);
+      if (!r.ok) throw new Error(r.error === 'not_found' ? 'That photo is not in Drive any more' : (r.error || 'photo not received'));
+      total = r.total; mime = r.mime || mime;
+      const bin = atob(r.data);
+      const arr = new Uint8Array(bin.length);
+      for (let j = 0; j < bin.length; j++) arr[j] = bin.charCodeAt(j);
+      parts.push(arr);
+    }
+    const small = await this.shrink(new Blob(parts, { type: mime }));
+    try { await DB.put('imgcache', { Photo_ID: photo.Photo_ID, blob: small, At: nowIso() }); } catch (e) { /* storage full: still show it */ }
+    return small;
+  },
+
+  /** Resolves { url, css } where css is a turn the browser must still do itself. */
+  async get(photo, onProgress) {
+    const deg = Number(photo.Rotate) || 0;
+    const key = photo.Photo_ID + ':' + deg;
+    if (this.memo.has(key)) return this.memo.get(key);
+    const b = await this.base(photo, onProgress);
+    const t = await this.turn(b, deg);
+    const out = { url: URL.createObjectURL(t.blob), css: t.css };
+    this.memo.set(key, out);
+    return out;
+  },
+
+  /** Quietly fetches card photos for cards waiting to be checked or shown. */
+  async prefetch(readings) {
+    if (this.prefetching || !navigator.onLine || !Settings.ready()) return;
+    this.prefetching = true;
+    try {
+      for (const r of readings) for (const p of r.photos || []) {
+        if (!navigator.onLine) return;
+        if (await DB.get('imgcache', p.Photo_ID)) continue;
+        const local = await DB.get('photos', p.Photo_ID);
+        if (local && local.blob) continue;
+        try { await this.base(p); } catch (e) { /* try again next time */ }
+      }
+    } finally { this.prefetching = false; }
+  }
+};
+
+/* Text helpers for the check and Show screens --------------------------- */
+
+const AMOUNT_RE = /(\d+\s*\/\s*\d+|\d*\s*[½¼¾⅓⅔⅛]|\d+(?:\.\d+)?\s*(?:°|degrees?\b)?|\b(?:one|two|three|four|five|six|half|dozen)\b)/gi;
+const FLAG_CLASS = { unsure: 'f-unsure', unreadable: 'f-unreadable', amount: 'f-amount' };
+const SECTION_LABEL = { title: 'Recipe name', subtitle: 'Under the name', heading: 'Heading',
+  ingredient: 'Ingredient', step: 'Step', note: 'Note' };
+
+const lineText = l => (l.status === 'changed' || l.status === 'added') ? (l.final ?? l.text) : l.text;
+const hasAmount = t => { AMOUNT_RE.lastIndex = 0; return AMOUNT_RE.test(t || ''); };
+const needsLook = l => (l.flags && l.flags.length) || hasAmount(l.text);
+
+/** Line text with flagged words and amounts marked. */
+function markedText(l) {
+  const text = l.text || '';
+  const spans = [];
+  for (const f of l.flags || []) {
+    if (!f.word) continue;
+    const i = text.toLowerCase().indexOf(String(f.word).toLowerCase());
+    if (i >= 0) spans.push({ a: i, b: i + f.word.length, cls: FLAG_CLASS[f.type] || 'f-unsure', tip: f.note || '' });
+  }
+  AMOUNT_RE.lastIndex = 0;
+  let m;
+  while ((m = AMOUNT_RE.exec(text))) {
+    if (!m[0].trim()) { AMOUNT_RE.lastIndex++; continue; }
+    const a = m.index, b = a + m[0].length;
+    if (!spans.some(s => a < s.b && b > s.a)) spans.push({ a, b, cls: 'f-amount', tip: 'Amount: please confirm' });
+  }
+  spans.sort((x, y) => x.a - y.a);
+  const out = el('span', {});
+  let at = 0;
+  for (const s of spans) {
+    if (s.a < at) continue;
+    out.append(text.slice(at, s.a), el('mark', { class: s.cls, title: s.tip }, text.slice(s.a, s.b)));
+    at = s.b;
+  }
+  out.append(text.slice(at));
+  return out;
+}
+
+function cardPhotos(rec) {
+  const order = { front: 0, back: 1, page2: 2, page3: 3, page4: 4 };
+  return (rec.photos || []).slice().sort((a, b) => (order[a.Side] ?? 9) - (order[b.Side] ?? 9));
+}
+
+/** Draws a card photo into a frame; the band marks the line being checked. */
+function photoPanel(rec, state, onSide) {
+  const photos = cardPhotos(rec);
+  const frame = el('div', { class: 'frame' });
+  const inner = el('div', { class: 'inner' });
+  const band = el('div', { class: 'band', hidden: true });
+  const msg = el('div', { class: 'framemsg', text: 'Getting the card photo...' });
+  frame.append(inner);
+  inner.append(msg);
+  const sideBtns = photos.length > 1 ? el('div', { class: 'seg' }, photos.map(p =>
+    el('button', { class: 'btn small' + (p.Side === state.side ? ' on' : ''), onclick: () => onSide(p.Side) }, SIDE_LABEL[p.Side] || p.Side))) : null;
+  const photo = photos.find(p => p.Side === state.side) || photos[0];
+
+  const place = () => {
+    const l = state.line;
+    inner.style.width = (state.zoom * 100) + '%';
+    if (!l || l.y0 === undefined || (l.side && photo && l.side !== photo.Side)) { band.hidden = true; return; }
+    const x0 = l.x0 ?? 0.02, x1 = l.x1 ?? 0.98;
+    Object.assign(band.style, { top: (l.y0 * 100) + '%', height: ((l.y1 - l.y0) * 100) + '%',
+      left: (x0 * 100) + '%', width: ((x1 - x0) * 100) + '%' });
+    band.hidden = false;
+    requestAnimationFrame(() => {
+      frame.scrollTop = Math.max(0, inner.offsetHeight * l.y0 - frame.clientHeight * 0.3);
+      frame.scrollLeft = Math.max(0, inner.offsetWidth * x0 - 12);
+    });
+  };
+  const zoomBtns = el('div', { class: 'seg' },
+    el('button', { class: 'btn small', 'aria-label': 'Smaller', onclick: () => { state.zoom = Math.max(1, state.zoom - 0.5); place(); } }, '−'),
+    el('button', { class: 'btn small', onclick: () => { state.zoom = 1; place(); } }, 'Whole card'),
+    el('button', { class: 'btn small', 'aria-label': 'Bigger', onclick: () => { state.zoom = Math.min(4, state.zoom + 0.5); place(); } }, '+'),
+    photo ? el('button', { class: 'btn small', onclick: async () => {
+      const next = String(((Number(photo.Rotate) || 0) + 90) % 360).replace(/^0$/, '');
+      photo.Rotate = next;
+      const local = await DB.get('photos', photo.Photo_ID);
+      if (local) { local.Rotate = next; await savePhotoMeta(local); }
+      else {
+        try { const r = await Api.call('updatePhoto', { record: { Photo_ID: photo.Photo_ID, Rotate: next } }); if (!r.ok) throw new Error(r.error); }
+        catch (e) { toast('Turned here only; could not save the turn: ' + e.message, 4000); }
+      }
+      await Readings.notePhotoTurn(photo.Photo_ID, next);
+      state.redraw();
+    } }, '↻ Turn') : null);
+
+  if (!photo) msg.textContent = 'No card photo for this recipe yet.';
+  else {
+    CardImages.get(photo, (i, n) => { msg.textContent = n > 1 ? `Getting the card photo (part ${i + 1} of ${n})...` : 'Getting the card photo...'; })
+      .then(im => {
+        const img = el('img', { src: im.url, alt: `Card ${SIDE_LABEL[photo.Side] || ''}`.trim(), style: rotStyle(im.css) });
+        img.addEventListener('load', place);
+        inner.replaceChildren(img, band);
+        place();
+      })
+      .catch(e => { msg.textContent = e.message; });
+  }
+  state.place = place;
+  return el('div', { class: 'ck-photo' }, sideBtns, frame, zoomBtns);
+}
+
+/* Show view: what Georgia sees ------------------------------------------- */
+
+function sideRecipe(rec, side) {
+  const lines = Readings.parse(rec).filter(l => l.status !== 'removed' && (l.side || 'front') === side);
+  const titleLine = lines.find(l => l.kind === 'title');
+  const firstSide = (Readings.parse(rec)[0] || {}).side || 'front';
+  // Italian name: on the side's title line, or the reading's Italian_Title for the first recipe.
+  const italian = ((titleLine && titleLine.italian) || (side === firstSide ? rec.Italian_Title : '') || '').trim();
+  const out = { title: titleLine ? lineText(titleLine) : (rec.Title || rec.recipeTitle || 'Recipe'), italian,
+    subtitle: lines.filter(l => l.kind === 'subtitle').map(lineText).join(' '), blocks: [] };
+  let cur = null;
+  for (const l of lines) {
+    if (l.kind === 'title' || l.kind === 'subtitle') continue;
+    if (l.kind === 'heading') { cur = null; out.blocks.push({ type: 'heading', text: lineText(l) }); continue; }
+    const type = l.kind === 'step' ? 'steps' : l.kind === 'note' ? 'notes' : 'ingredients';
+    if (!cur || cur.type !== type) { cur = { type, items: [] }; out.blocks.push(cur); }
+    cur.items.push(lineText(l));
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
 /* Screens                                                              */
 /* ------------------------------------------------------------------ */
 
@@ -803,6 +1159,9 @@ const Screens = {
       if (isFront || !firstThumb.has(p.Recipe_ID)) firstThumb.set(p.Recipe_ID, p);
     }
     const recent = recipes.slice(0, 8);
+    const ready = await Readings.readyCount();
+    const nReadings = (await Readings.all()).length;
+    Readings.refresh().then(c => { if (c && current.name === 'home') render(); });
     const list = el('ul', { class: 'list' });
     for (const r of recent) {
       const t = firstThumb.get(r.Recipe_ID);
@@ -813,6 +1172,9 @@ const Screens = {
           el('div', { class: 't2', text: [r.From_Person, `${n} photo${n === 1 ? '' : 's'}`].filter(Boolean).join(' · ') })))));
     }
     return el('div', {},
+      ready ? el('button', { class: 'readybtn', onclick: () => go('readings') },
+        el('span', { class: 'n', text: String(ready) }),
+        el('span', { class: 'lbl', text: `card${ready === 1 ? '' : 's'} ready to check` })) : null,
       el('div', { class: 'bigbtns' },
         el('button', { class: 'bigbtn primary', onclick: () => startNewCard(false) },
           el('span', { class: 'ico' }, '📇'), el('span', { class: 'lbl' }, 'New recipe card'),
@@ -824,7 +1186,8 @@ const Screens = {
       el('div', { class: 'row' },
         el('button', { class: 'btn', onclick: () => go('recipes') }, `All recipes (${recipes.length})`),
         el('button', { class: 'btn', onclick: () => go('people') }, `People (${people.length})`),
-        el('button', { class: 'btn', onclick: () => go('inbox') }, `Sort later (${inbox.length})`)),
+        el('button', { class: 'btn', onclick: () => go('inbox') }, `Sort later (${inbox.length})`),
+        el('button', { class: 'btn', onclick: () => go('readings') }, `Card readings (${nReadings})`)),
       el('h2', { text: 'Recent recipes' }),
       recent.length ? list : el('div', { class: 'empty', text: 'No recipes yet. Tap New recipe card to start.' }));
   },
@@ -842,7 +1205,8 @@ const Screens = {
     const title = el('input', { type: 'text', value: r.Title, placeholder: 'e.g. Grandma\'s Apple Pie', autocomplete: 'off' });
     const from = el('input', { type: 'text', value: r.From_Person, list: 'peopleNames', autocomplete: 'off' });
     const names = el('datalist', { id: 'peopleNames' }, people.map(p => el('option', { value: p.Name })));
-    const cat = el('select', {}, CATEGORIES.map(c => el('option', { value: c, selected: c === r.Category }, c || '(choose later)')));
+    const chapterList = CHAPTERS.some(([v]) => v === (r.Category || '')) ? CHAPTERS : [...CHAPTERS, [r.Category, r.Category]];
+    const cat = el('select', {}, chapterList.map(([v, l]) => el('option', { value: v, selected: v === (r.Category || '') }, l)));
     const notes = el('textarea', { placeholder: 'Anything to remember: who makes it, when it is served, a story...' }, r.Capture_Notes || '');
     let saveTimer;
     const autosave = () => {
@@ -879,7 +1243,7 @@ const Screens = {
       photos.length ? grid : el('div', { class: 'empty', text: 'No photos yet.' }),
       el('label', { class: 'field' }, 'Recipe name ', el('span', { class: 'hint' }, '(optional now)'), title),
       el('label', { class: 'field' }, 'From ', el('span', { class: 'hint' }, '(whose recipe)'), from, names),
-      el('label', { class: 'field' }, 'Category', cat),
+      el('label', { class: 'field' }, 'Chapter', cat),
       el('label', { class: 'field' }, 'Notes', notes),
       el('div', { class: 'row' },
         el('button', { class: 'btn primary', onclick: () => { autosave(); startNewCard(true); } }, '📇 Save, next card'),
@@ -984,6 +1348,217 @@ const Screens = {
                     : el('div', { class: 'empty', text: 'Nothing to sort.' }));
   },
 
+  async readings() {
+    setTitle('Cards to check');
+    const changed = Readings.refresh(true);
+    const list = await Readings.all();
+    changed.then(c => { if (c && current.name === 'readings') render(); });
+    const photos = await livePhotos();
+    const ul = el('ul', { class: 'list' });
+    for (const r of list) {
+      const local = photos.find(p => p.Recipe_ID === r.Recipe_ID && p.Kind === 'card' && p.Side === 'front' && p.thumb);
+      const n = Readings.parse(r);
+      const left = n.filter(l => !l.status || l.status === 'open').length;
+      const pill = el('span', { class: 'pill ' + (READY.includes(r.Status) ? 'warn' : 'ok') }, STATUS_LABEL[r.Status] || r.Status || '');
+      ul.append(el('li', { class: 'two' },
+        el('button', { onclick: () => go('check', { id: r.Recipe_ID }) },
+          local ? el('img', { class: 'thumbsm', src: blobUrl(local.Photo_ID + ':t', local.thumb), alt: '', style: rotStyle(local.Rotate) }) : el('span', { class: 'thumbsm ph' }, '📇'),
+          el('span', { class: 'txt' }, el('div', { class: 't1', text: r.Title || r.recipeTitle || 'Untitled card' }),
+            el('div', { class: 't2' }, pill, ` ${n.length} lines` + (left && READY.includes(r.Status) ? `, ${left} to go` : '')))),
+        el('button', { class: 'btn small side', onclick: () => go('show', { id: r.Recipe_ID }) }, 'Show')));
+    }
+    const toCheck = list.filter(r => READY.includes(r.Status)).length;
+    CardImages.prefetch(list);
+    return el('div', {},
+      el('p', { class: 'muted', text: list.length
+        ? `${toCheck} card${toCheck === 1 ? '' : 's'} ready to check. Tap a card to check it line by line, or Show to see it large.`
+        : (Settings.ready() ? 'No readings yet. After you photograph cards, ask Claude to read the new cards.' : 'Set up the Drive connection first.') }),
+      list.length ? el('div', { class: 'row' },
+        el('button', { class: 'btn primary', onclick: () => go('show', { id: (list.find(r => !READY.includes(r.Status)) || list[0]).Recipe_ID }) }, '🖥️ Show recipes large'),
+        el('button', { class: 'btn', onclick: async () => { toast('Checking for new readings...'); await Readings.refresh(true); render(); } }, '↻ Look for new')) : null,
+      list.length ? ul : null);
+  },
+
+  async check({ id }) {
+    const check = Screens.check;
+    const rec = await DB.get('readings', id);
+    if (!rec) return el('div', { class: 'empty', text: 'This reading is not on this device. Go back and tap Look for new.' });
+    setTitle(rec.Title || rec.recipeTitle || 'Check card');
+    const lines = Readings.parse(rec);
+    const wide = !!(window.matchMedia && window.matchMedia('(min-width: 900px)').matches);
+    const st = check.state && check.state.id === id ? check.state
+      : (check.state = { id, i: Math.max(0, lines.findIndex(l => !l.status || l.status === 'open')), onlyMarked: false,
+                         zoom: wide ? 1 : 2, side: (lines[0] && lines[0].side) || 'front', editing: false });
+    if (st.i > lines.length) st.i = lines.length;
+    const line = lines[st.i];
+    if (line && line.side && cardPhotos(rec).some(p => p.Side === line.side)) st.side = line.side;
+    st.line = line;
+    st.redraw = () => render();
+
+    const persist = async (status) => {
+      rec.Lines = JSON.stringify(lines);
+      if (status) rec.Status = status;
+      else if (rec.Status === 'ready to check') rec.Status = 'checking';
+      await Readings.save(rec);
+    };
+    const wants = l => (!l.status || l.status === 'open') && (!st.onlyMarked || needsLook(l));
+    const advance = () => {
+      const after = lines.findIndex((l, k) => k > st.i && wants(l));
+      const any = after >= 0 ? after : lines.findIndex(wants);
+      st.i = any >= 0 ? any : lines.length; // past the end = all done
+      st.editing = false;
+      render();
+    };
+    const mark = async (status, final) => {
+      line.status = status;
+      if (final !== undefined) line.final = final; else delete line.final;
+      await persist();
+      advance();
+    };
+    const left = lines.filter(l => !l.status || l.status === 'open').length;
+    const asks = lines.filter(l => l.status === 'ask').length;
+
+    const panel = photoPanel(rec, st, side => {
+      st.side = side;
+      const k = lines.findIndex(l => (l.side || 'front') === side);
+      if (k >= 0) st.i = k;
+      render();
+    });
+
+    let card;
+    if (!lines.length) {
+      card = el('div', { class: 'empty', text: 'Claude has not written any lines for this card yet.' });
+    } else if (st.i >= lines.length || (!left && !line)) {
+      card = el('div', { class: 'linecard done' },
+        el('h2', { text: left ? `${left} line${left === 1 ? '' : 's'} still to check` : 'Every line is checked' }),
+        asks ? el('p', { text: `${asks} line${asks === 1 ? ' is' : 's are'} marked Ask family.` }) : null,
+        el('div', { class: 'row' },
+          el('button', { class: 'btn primary', onclick: async () => {
+            await persist('checked'); toast('Marked checked'); Sync.soon(300); go('show', { id }, true);
+          } }, '✓ Finished, show it large'),
+          left ? el('button', { class: 'btn', onclick: () => { st.onlyMarked = false; st.i = lines.findIndex(l => !l.status || l.status === 'open'); render(); } }, 'Check the rest')
+               : el('button', { class: 'btn', onclick: () => { st.i = 0; render(); } }, 'Go over it again')));
+    } else {
+      const editBox = el('textarea', { class: 'edit', rows: 3 }, lineText(line));
+      const flags = (line.flags || []).filter(f => f.note);
+      card = el('div', { class: 'linecard' + (line.status && line.status !== 'open' ? ' st-' + line.status : '') },
+        el('div', { class: 'linehead' },
+          el('span', { text: `${SECTION_LABEL[line.kind] || 'Line'} · ${SIDE_LABEL[line.side] || 'Front'}` }),
+          el('span', { text: `Line ${st.i + 1} of ${lines.length}` })),
+        st.editing ? el('div', {}, el('label', { class: 'field' }, 'What the card says', editBox),
+          el('div', { class: 'row' },
+            el('button', { class: 'btn primary', onclick: () => {
+              const v = editBox.value.trim();
+              if (!v) { editBox.focus(); return; }
+              if (line.status === 'added') return mark('added', v);
+              mark(v === line.text ? 'ok' : 'changed', v === line.text ? undefined : v);
+            } }, 'Save'),
+            el('button', { class: 'btn', onclick: async () => {
+              st.editing = false;
+              if (line.status === 'added' && !line.final) { lines.splice(st.i, 1); st.i = Math.max(0, st.i - 1); await persist(); }
+              render();
+            } }, 'Cancel'),
+            el('button', { class: 'btn danger', onclick: () => mark('removed') }, 'Not on the card')))
+          : el('div', { class: 'linetext' }, line.status === 'changed' || line.status === 'added'
+              ? el('span', {}, el('s', { class: 'was', text: line.status === 'changed' ? line.text : '' }), ' ', lineText(line))
+              : markedText(line)),
+        flags.length ? el('ul', { class: 'ainotes' }, flags.map(f => el('li', {}, el('mark', { class: FLAG_CLASS[f.type] || 'f-unsure' }, f.word || ''), ' ', f.note))) : null,
+        line.kind === 'title' && line.italian ? el('p', { class: 'muted', text: 'Italian name for the cookbook: ' + line.italian }) : null,
+        line.note ? el('p', { class: 'ainote', text: 'Claude: ' + line.note }) : null,
+        line.status && line.status !== 'open' ? el('p', { class: 'muted', text: { ok: 'You said this is right.', changed: 'You changed this line.', ask: 'Marked: ask family.', removed: 'Marked: not on the card.', added: 'You added this line.' }[line.status] || '' }) : null,
+        st.editing ? null : el('div', { class: 'row actions' },
+          el('button', { class: 'btn ok', onclick: () => mark('ok') }, '✓ Right'),
+          el('button', { class: 'btn', onclick: () => { st.editing = true; render(); } }, '✎ Change'),
+          el('button', { class: 'btn', onclick: () => mark('ask') }, '? Ask family')),
+        el('div', { class: 'row nav' },
+          el('button', { class: 'btn small', disabled: st.i === 0, onclick: () => { st.i--; st.editing = false; render(); } }, '‹ Back'),
+          el('button', { class: 'btn small', onclick: () => {
+            lines.splice(st.i + 1, 0, { id: 'add-' + Date.now().toString(36), side: line.side || 'front', kind: line.kind === 'title' ? 'ingredient' : line.kind,
+              text: '', final: '', status: 'added', y0: line.y1, y1: line.y1 });
+            st.i++; st.editing = true;
+            persist().then(render);
+          } }, '+ Add a missed line'),
+          el('button', { class: 'btn small', disabled: st.i >= lines.length - 1, onclick: () => { st.i++; st.editing = false; render(); } }, 'Next ›')));
+      if (st.editing) setTimeout(() => { editBox.focus(); }, 50);
+    }
+
+    const legend = el('p', { class: 'legend' },
+      el('mark', { class: 'f-unsure' }, 'unsure'), ' ', el('mark', { class: 'f-unreadable' }, 'can\'t read'), ' ',
+      el('mark', { class: 'f-amount' }, 'amount'), ' always confirm amounts');
+    const only = el('input', { type: 'checkbox', checked: st.onlyMarked, onchange: () => { st.onlyMarked = only.checked; } });
+    const all = el('ol', { class: 'alllines' }, lines.map((l, k) => el('li', { class: (k === st.i ? 'cur ' : '') + 'st-' + (l.status || 'open') },
+      el('button', { onclick: () => { st.i = k; st.editing = false; render(); } },
+        el('span', { class: 'dot' }), lineText(l) || '(empty)'))));
+
+    return el('div', { class: 'check' + (wide ? ' wide' : '') },
+      panel,
+      el('div', { class: 'ck-text' },
+        el('div', { class: 'progress', text: lines.length ? `${lines.length - left} of ${lines.length} lines checked` + (asks ? ` · ${asks} to ask family` : '') : '' }),
+        card,
+        rec.AI_Notes ? el('details', { class: 'ainotes-all' }, el('summary', { text: 'Claude\'s notes on this card' }), el('p', { text: rec.AI_Notes })) : null,
+        legend,
+        el('label', { class: 'check' }, only, 'Only stop on highlighted lines'),
+        el('details', { class: 'linelist', open: wide }, el('summary', { text: 'All lines' }), all)));
+  },
+
+  async show({ id, side }) {
+    const show = Screens.show;
+    let list = (await Readings.all());
+    const rec = list.find(r => r.Recipe_ID === id);
+    if (!rec) return el('div', { class: 'empty', text: 'Not found on this device.' });
+    const showable = list.filter(r => !READY.includes(r.Status));
+    const ring = showable.some(r => r.Recipe_ID === id) ? showable : list;
+    const at = ring.findIndex(r => r.Recipe_ID === id);
+    const photos = cardPhotos(rec);
+    const sides = [...new Set([...photos.map(p => p.Side), ...Readings.parse(rec).map(l => l.side || 'front')])];
+    const curSide = side && sides.includes(side) ? side : sides[0] || 'front';
+    const recipe = sideRecipe(rec, curSide);
+    setTitle(recipe.italian || recipe.title);
+    const from = Settings.get().defaultFrom;
+    const photo = photos.find(p => p.Side === curSide);
+    const picBox = el('div', { class: 'show-photo' }, el('div', { class: 'framemsg', text: photo ? 'Getting the card photo...' : '' }));
+    if (photo) CardImages.get(photo).then(im => picBox.replaceChildren(el('img', { src: im.url, alt: 'Recipe card', style: rotStyle(im.css) })))
+      .catch(e => picBox.replaceChildren(el('div', { class: 'framemsg', text: e.message })));
+    const move = d => { const n = ring[(at + d + ring.length) % ring.length]; go('show', { id: n.Recipe_ID }, true); };
+    const pageId = /^[\w-]{20,}$/.test(rec.Page_File_ID || '') ? rec.Page_File_ID : '';
+
+    const body = el('div', { class: 'show-text' },
+      rec.Chapter ? el('div', { class: 'show-chapter', text: rec.Chapter }) : null,
+      // Italian cookbook style: Italian name as the heading, English name smaller beneath it.
+      el('h1', { text: recipe.italian || recipe.title }),
+      recipe.italian ? el('div', { class: 'show-english', text: recipe.title }) : null,
+      recipe.subtitle ? el('div', { class: 'show-sub', text: recipe.subtitle }) : null,
+      from ? el('div', { class: 'show-from', text: `From ${from}'s recipe box` }) : null,
+      recipe.blocks.map(b => b.type === 'heading' ? el('h2', { text: b.text })
+        : b.type === 'steps' ? el('ol', { class: 'show-steps' }, b.items.map(t => el('li', { text: t })))
+        : b.type === 'notes' ? el('div', { class: 'show-notes' }, b.items.map(t => el('p', { text: t })))
+        : el('ul', { class: 'show-ing' }, b.items.map(t => el('li', { text: t })))),
+      rec.Story ? el('p', { class: 'show-story', text: rec.Story }) : null,
+      READY.includes(rec.Status) ? el('p', { class: 'show-draft', text: 'Not checked yet' }) : null);
+
+    const close = () => { if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); go('readings', {}, true); };
+    show.keys && document.removeEventListener('keydown', show.keys);
+    show.keys = e => {
+      if (current.name !== 'show') { document.removeEventListener('keydown', show.keys); return; }
+      if (e.key === 'ArrowRight' && ring.length > 1) move(1);
+      else if (e.key === 'ArrowLeft' && ring.length > 1) move(-1);
+      else if (e.key === 'Escape' && !document.fullscreenElement) close();
+    };
+    document.addEventListener('keydown', show.keys);
+
+    return el('div', { class: 'show' },
+      el('div', { class: 'show-main' }, picBox, body),
+      el('div', { class: 'show-bar' },
+        sides.length > 1 ? sides.map(sd => el('button', { class: 'btn big' + (sd === curSide ? ' on' : ''), onclick: () => go('show', { id, side: sd }, true) }, SIDE_LABEL[sd] || sd)) : null,
+        ring.length > 1 ? el('button', { class: 'btn big', onclick: () => move(-1) }, '‹ Previous') : null,
+        ring.length > 1 ? el('button', { class: 'btn big', onclick: () => move(1) }, 'Next ›') : null,
+        document.fullscreenEnabled ? el('button', { class: 'btn big', onclick: () => {
+          if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen().catch(() => {});
+        } }, '⛶ Full screen') : null,
+        pageId ? el('a', { class: 'btn big', href: `https://drive.google.com/file/d/${pageId}/view`, target: '_blank', rel: 'noopener' }, '📄 Printable page') : null,
+        el('button', { class: 'btn big', onclick: close }, '✕ Close')));
+  },
+
   async settings() {
     setTitle('Setup');
     const s = Settings.get();
@@ -1066,7 +1641,12 @@ async function restoreFromDrive() {
 
 window.addEventListener('online', () => { renderSyncBar(); Sync.soon(500); });
 window.addEventListener('offline', () => renderSyncBar());
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { Sync.soon(500); } });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  Sync.soon(500);
+  // Coming back to the app: look for cards Claude has just read.
+  Readings.refresh(true).then(c => { if (c && (current.name === 'home' || current.name === 'readings')) render(); });
+});
 
 (async function start() {
   try {

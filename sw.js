@@ -1,7 +1,7 @@
 /* Family Cookbook service worker: keeps the app itself on the phone so it
  * opens with no signal. It never touches uploads to Google (those go
  * straight to the network and are retried by the app). */
-const CACHE = 'family-cookbook-v0.1.5';
+const CACHE = 'family-cookbook-v0.2.0';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest',
   'icon-192.png', 'icon-512.png', 'icon-512-maskable.png', 'apple-touch-icon.png'];
 
