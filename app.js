@@ -1,4 +1,7 @@
 /* Family Cookbook capture app - phone side
+ * Version 0.2.1 (Dec 8, 2026): the check screen fits the screen with no page
+ * scroll. Phone: photo in the top half, checking in the bottom half, normal
+ * phone-size text. Chromebook: both sides fit, the right side scrolls itself.
  * Version 0.2.0 (Dec 7, 2026): adds checking Claude's readings of the cards
  * (phone top/bottom, Chromebook side by side) and the large-print Show view.
  *
@@ -8,7 +11,7 @@
  */
 'use strict';
 
-const APP_VERSION = '0.2.0';
+const APP_VERSION = '0.2.1';
 const CHUNK_RAW_BYTES = 3 * 1024 * 1024; // must match Code.gs; multiple of 3
 const THUMB_PX = 360;
 // Cookbook chapters (Italian course order). Value is what goes in the Sheet.
@@ -1071,8 +1074,10 @@ function photoPanel(rec, state, onSide) {
   const msg = el('div', { class: 'framemsg', text: 'Getting the card photo...' });
   frame.append(inner);
   inner.append(msg);
-  const sideBtns = photos.length > 1 ? el('div', { class: 'seg' }, photos.map(p =>
-    el('button', { class: 'btn small' + (p.Side === state.side ? ' on' : ''), onclick: () => onSide(p.Side) }, SIDE_LABEL[p.Side] || p.Side))) : null;
+  const sideList = photos.length > 1 ? photos.map(p =>
+    el('button', { class: 'btn small' + (p.Side === state.side ? ' on' : ''), onclick: () => onSide(p.Side) }, SIDE_LABEL[p.Side] || p.Side)) : [];
+  // Chromebook: sides on their own row. Phone: one slim row with the zoom buttons.
+  const sideBtns = state.wide && sideList.length ? el('div', { class: 'seg' }, sideList) : null;
   const photo = photos.find(p => p.Side === state.side) || photos[0];
 
   const place = () => {
@@ -1089,8 +1094,9 @@ function photoPanel(rec, state, onSide) {
     });
   };
   const zoomBtns = el('div', { class: 'seg' },
+    state.wide ? null : sideList,
     el('button', { class: 'btn small', 'aria-label': 'Smaller', onclick: () => { state.zoom = Math.max(1, state.zoom - 0.5); place(); } }, '−'),
-    el('button', { class: 'btn small', onclick: () => { state.zoom = 1; place(); } }, 'Whole card'),
+    el('button', { class: 'btn small', 'aria-label': 'Whole card', onclick: () => { state.zoom = 1; place(); } }, state.wide ? 'Whole card' : 'Whole'),
     el('button', { class: 'btn small', 'aria-label': 'Bigger', onclick: () => { state.zoom = Math.min(4, state.zoom + 0.5); place(); } }, '+'),
     photo ? el('button', { class: 'btn small', onclick: async () => {
       const next = String(((Number(photo.Rotate) || 0) + 90) % 360).replace(/^0$/, '');
@@ -1104,6 +1110,28 @@ function photoPanel(rec, state, onSide) {
       await Readings.notePhotoTurn(photo.Photo_ID, next);
       state.redraw();
     } }, '↻ Turn') : null);
+
+  // Two-finger pinch zooms the photo inside its box (not the whole screen).
+  let pinch = null;
+  const gap = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+  frame.addEventListener('touchstart', e => {
+    if (e.touches.length !== 2 || !inner.offsetWidth) return;
+    const r = frame.getBoundingClientRect();
+    const mx = (e.touches[0].clientX + e.touches[1].clientX) / 2 - r.left;
+    const my = (e.touches[0].clientY + e.touches[1].clientY) / 2 - r.top;
+    pinch = { d: gap(e.touches) || 1, z: state.zoom, mx, my,
+      fx: (frame.scrollLeft + mx) / inner.offsetWidth, fy: (frame.scrollTop + my) / Math.max(1, inner.offsetHeight) };
+  }, { passive: true });
+  frame.addEventListener('touchmove', e => {
+    if (!pinch || e.touches.length !== 2) return;
+    e.preventDefault();
+    state.zoom = Math.min(4, Math.max(1, pinch.z * gap(e.touches) / pinch.d));
+    inner.style.width = (state.zoom * 100) + '%';
+    frame.scrollLeft = Math.max(0, pinch.fx * inner.offsetWidth - pinch.mx);
+    frame.scrollTop = Math.max(0, pinch.fy * inner.offsetHeight - pinch.my);
+  }, { passive: false });
+  frame.addEventListener('touchend', e => { if (e.touches.length < 2) pinch = null; });
+  frame.addEventListener('touchcancel', () => { pinch = null; });
 
   if (!photo) msg.textContent = 'No card photo for this recipe yet.';
   else {
@@ -1389,6 +1417,7 @@ const Screens = {
     const st = check.state && check.state.id === id ? check.state
       : (check.state = { id, i: Math.max(0, lines.findIndex(l => !l.status || l.status === 'open')), onlyMarked: false,
                          zoom: wide ? 1 : 2, side: (lines[0] && lines[0].side) || 'front', editing: false });
+    st.wide = wide;
     if (st.i > lines.length) st.i = lines.length;
     const line = lines[st.i];
     if (line && line.side && cardPhotos(rec).some(p => p.Side === line.side)) st.side = line.side;
@@ -1479,7 +1508,11 @@ const Screens = {
             persist().then(render);
           } }, '+ Add a missed line'),
           el('button', { class: 'btn small', disabled: st.i >= lines.length - 1, onclick: () => { st.i++; st.editing = false; render(); } }, 'Next ›')));
-      if (st.editing) setTimeout(() => { editBox.focus(); }, 50);
+      if (st.editing) setTimeout(() => {
+        editBox.focus();
+        // The keyboard takes part of the screen: keep the box in view.
+        setTimeout(() => { if (editBox.scrollIntoView) editBox.scrollIntoView({ block: 'nearest' }); }, 350);
+      }, 50);
     }
 
     const legend = el('p', { class: 'legend' },
@@ -1490,7 +1523,9 @@ const Screens = {
       el('button', { onclick: () => { st.i = k; st.editing = false; render(); } },
         el('span', { class: 'dot' }), lineText(l) || '(empty)'))));
 
-    return el('div', { class: 'check' + (wide ? ' wide' : '') },
+    // 0.2.1: own class (not 'check', which is the tick-box label style); the
+    // screen is a fixed frame, and only the photo box and the text side scroll.
+    return el('div', { class: 'ckscr' + (wide ? ' wide' : '') + (st.editing ? ' editing' : '') },
       panel,
       el('div', { class: 'ck-text' },
         el('div', { class: 'progress', text: lines.length ? `${lines.length - left} of ${lines.length} lines checked` + (asks ? ` · ${asks} to ask family` : '') : '' }),

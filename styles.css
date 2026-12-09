@@ -122,11 +122,44 @@ textarea { min-height: 96px; resize: vertical; }
 .seg { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
 .seg .btn { flex: 1 1 auto; }
 
-body[data-screen=check] main { max-width: 1500px; }
-.check.wide { display: grid; grid-template-columns: minmax(0, 11fr) minmax(0, 9fr); gap: 18px; align-items: start; }
-.check.wide .ck-photo { position: sticky; top: 76px; }
-.frame { position: relative; height: 42vh; overflow: auto; background: #1d1a18; border-radius: 12px; }
-.check.wide .frame { height: calc(100vh - 220px); }
+/* 0.2.1 check screen: a fixed frame the size of the screen. The page never
+   scrolls; the photo box pans and zooms inside itself, and the text side
+   scrolls up and down inside itself. Nothing scrolls side to side. */
+body[data-screen=check] { height: 100vh; height: 100dvh; overflow: hidden; display: flex; flex-direction: column; }
+body[data-screen=check] .topbar { position: static; flex: none; }
+body[data-screen=check] .syncbar { flex: none; }
+body[data-screen=check] main { flex: 1; min-height: 0; width: 100%; max-width: 1500px; padding: 8px 10px 6px;
+  display: flex; flex-direction: column; }
+.ckscr { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.ck-photo { flex: 0 0 46%; min-height: 0; display: flex; flex-direction: column; }
+.ckscr.editing .ck-photo { flex-basis: 33%; }
+.ck-photo .seg { flex: none; flex-wrap: nowrap; margin: 4px 0; }
+.ck-photo .seg .btn.small { flex: 1 1 0; min-width: 0; min-height: 40px; padding: 4px 6px; font-size: .85rem;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ck-text { flex: 1; min-height: 0; min-width: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+  padding: 0 2px 8px; }
+.frame { position: relative; flex: 1; min-height: 0; overflow: auto; background: #1d1a18; border-radius: 12px;
+  touch-action: pan-x pan-y; }
+/* Phone sizes: normal print; large print stays on the Chromebook. */
+.ckscr:not(.wide) .progress { font-size: .85rem; margin: 2px 0 6px; }
+.ckscr:not(.wide) .linecard { padding: 10px 12px; }
+.ckscr:not(.wide) .linehead { font-size: .78rem; }
+.ckscr:not(.wide) .linetext { font-size: 1.1rem; line-height: 1.4; margin: 6px 0; }
+.ckscr:not(.wide) textarea.edit { font-size: 1rem; min-height: 64px; }
+.ckscr:not(.wide) .row { gap: 6px; margin: 6px 0; }
+.ckscr:not(.wide) .row > .btn { flex: 1 1 0; min-width: 0; }
+.ckscr:not(.wide) .actions .btn { min-height: 48px; font-size: .95rem; padding: 6px 4px; }
+.ckscr:not(.wide) .nav .btn { min-height: 44px; font-size: .82rem; padding: 4px 4px; }
+.ckscr:not(.wide) .nav .btn:nth-child(2) { flex-grow: 1.7; }
+.ckscr:not(.wide) .actions .btn:last-child { flex-grow: 1.25; }
+.ckscr:not(.wide) .ainotes, .ckscr:not(.wide) .ainote, .ckscr:not(.wide) .muted,
+.ckscr:not(.wide) .legend { font-size: .82rem; }
+.ckscr:not(.wide) .check { font-size: .9rem; min-height: 44px; }
+/* Chromebook: photo left, text right, both the full height of the screen. */
+.ckscr.wide { display: grid; grid-template-columns: minmax(0, 11fr) minmax(0, 9fr); grid-template-rows: minmax(0, 1fr);
+  gap: 18px; }
+.ckscr.wide .ck-photo { flex: none; height: 100%; }
+.ckscr.wide .ck-text { height: 100%; }
 .frame .inner { position: relative; width: 100%; }
 .frame img { display: block; width: 100%; height: auto; }
 .frame .band { position: absolute; border: 3px solid #ffb300; border-radius: 6px; background: rgba(255, 179, 0, .14);
@@ -141,7 +174,7 @@ body[data-screen=check] main { max-width: 1500px; }
 .linecard.done { border-left-color: var(--ok); }
 .linehead { display: flex; justify-content: space-between; color: var(--muted); font-size: .88rem; }
 .linetext { font-size: 1.45rem; line-height: 1.5; margin: 10px 0; font-family: Georgia, "Times New Roman", serif; }
-.check.wide .linetext { font-size: 1.6rem; }
+.ckscr.wide .linetext { font-size: 1.6rem; }
 .linetext .was { color: var(--bad); }
 textarea.edit { font-size: 1.25rem; min-height: 80px; }
 mark { border-radius: 4px; padding: 0 2px; color: inherit; }
